@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Room } from './worker.mjs';
+import worker, { Room } from './worker.mjs';
 
 function setup(initial = {}) {
   const data = new Map(Object.entries(initial));
@@ -88,4 +88,17 @@ test('room metadata is persisted and bad sticker coordinates are rejected', asyn
   await x.room.webSocketMessage(a.ws, JSON.stringify({ type: 'sticker', op: 'upsert',
     sticker: { id: 'bad', emoji: '❤️', x: Infinity, y: 0, size: 40 } }));
   assert.equal(x.data.has('stickers'), false);
+});
+
+
+test('room sync accepts both production origins without allowing lookalikes', async () => {
+  const url = 'https://sync.querencia.art/room/' + 'a'.repeat(32);
+  for (const origin of ['https://draw.querencia.art', 'https://draw.0xque.com']) {
+    const response = await worker.fetch(new Request(url, { headers: { Origin: origin } }), {});
+    assert.equal(response.status, 426);
+  }
+  for (const origin of ['https://draw.0xque.com.example.org', 'http://draw.0xque.com', 'https://0xque.com']) {
+    const response = await worker.fetch(new Request(url, { headers: { Origin: origin } }), {});
+    assert.equal(response.status, 403);
+  }
 });
