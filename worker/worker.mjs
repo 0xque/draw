@@ -1,6 +1,7 @@
 
 const MAX=900000;
-const allowed=new Set(["https://draw.querencia.art","https://draw-querencia-art.vercel.app","http://localhost:5173"]);
+const boardOrigins=new Set(["https://draw.querencia.art","https://draw.0xque.com"]);
+const allowed=new Set([...boardOrigins,"https://draw-querencia-art.vercel.app","http://localhost:5173"]);
 const newer=(a,b)=>!a||b.version>a.version||(b.version===a.version&&(b.versionNonce||0)>(a.versionNonce||0));
 export class Room {
   constructor(ctx, env) {
@@ -192,7 +193,7 @@ function boardId(input){
  let id=raw;
  if(raw.includes("://")||raw.startsWith("draw.")){
   let url;try{url=new URL(raw.startsWith("http")?raw:"https://"+raw)}catch{throw Error("Invalid board URL")}
-  if(url.hostname!=="draw.querencia.art")throw Error("Board must be hosted on draw.querencia.art");
+  if(!boardOrigins.has(url.origin))throw Error("Board must be hosted on draw.querencia.art or draw.0xque.com");
   id=new URLSearchParams(url.hash.slice(1)).get("room")||"";
  }
  if(!BOARD_PATTERN.test(id))throw Error("Provide a shared board URL containing a 32-character #room ID");
