@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useAppStore } from '../store';
 import { useExcalidrawFilesStore } from '../store/excalidrawFiles';
 import { useLiveRoom } from './useLiveRoom';
+import { recordReplay } from './replayHistory';
 
 export const useExcalidrawSync = (tabId: number) => {
   const theme = useAppStore(s => s.theme);
@@ -35,6 +36,7 @@ export const useExcalidrawSync = (tabId: number) => {
       elements: scene,
       appState: { viewBackgroundColor: state.viewBackgroundColor, zoom: state.zoom, scrollX: state.scrollX, scrollY: state.scrollY }
     });
+    if (state.cursorButton === "up" && !state.newElement && !state.editingTextElement && !state.multiElement) recordReplay(tabId, scene);
     void setFiles(files);
     live.sceneChanged(scene, files);
     live.sendView(state);
