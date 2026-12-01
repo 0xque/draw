@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { resolve, extname } from 'node:path';
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core');
+const root=resolve('public');
+const types={'.html':'text/html','.js':'text/javascript','.css':'text/css','.woff2':'font/woff2','.svg':'image/svg+xml','.png':'image/png'};
+const server=createServer(async(req,res)=>{try{let f=resolve(root,'.'+new URL(req.url,'http://localhost').pathname);if((await stat(f)).isDirectory())f=resolve(f,'index.html');res.setHeader('Content-Type',types[extname(f)]||'application/octet-stream');res.end(await readFile(f));}catch{res.writeHead(404);res.end();}});
+await new Promise(r=>server.listen(0,'127.0.0.1',r));
+const url='http://127.0.0.1:'+server.address().port;
+const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,headless:true,args:['--no-sandbox']});
+const page=await browser.newPage({viewport:{width:1280,height:800},acceptDownloads:true});
+const errors=[];page.on('pageerror',e=>{errors.push(e.message);console.log('page error',e.message);});
+const storage=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('excalidraw-tabs-data')));
+const current=async()=>{const s=await storage();return s.tabs.find(t=>t.id===s.currentTabId).elements.filter(e=>!e.isDeleted);};
+const until=async(fn,label)=>{for(let i=0;i<120;i++){if(await fn())return;await page.waitForTimeout(75);}throw Error('Timed out: '+label);};
+const dialog=page.getByRole('dialog',{name:'Drawing replay'});
+const timeline=()=>dialog.getByRole('slider',{name:'Replay timeline'});
+const open=async()=>{await page.getByRole('button',{name:'Replay drawing'}).click();await dialog.waitFor();await dialog.locator('canvas').waitFor();};
+const history=()=>page.evaluate(()=>new Promise((resolve,reject)=>{const req=indexedDB.open('draw-replay-v1');req.onerror=()=>reject(req.error);req.onsuccess=()=>{const db=req.result;const id=JSON.parse(localStorage.getItem('excalidraw-tabs-data')).currentTabId;const read=db.transaction('boards','readonly').objectStore('boards').get(String(id));read.onsuccess=()=>{db.close();resolve(read.result)};read.onerror=()=>reject(read.error)}}));
+async function draw(tool,x,y){
+  await page.mouse.click(tool==='pen'?720:520,79);await page.waitForTimeout(100);
+  await page.mouse.move(x,y);await page.mouse.down();for(let i=1;i<=15;i++)await page.mouse.move(x+i*7,y+Math.sin(i/2)*24+i*2);
+  await page.mouse.up();await page.keyboard.press('Escape');await page.waitForTimeout(350);
+}
+try{
+  await page.goto(url);await page.locator('canvas').first().waitFor();await page.waitForTimeout(850);
+  await draw('pen',420,300);await until(async()=>(await current()).length===1,'stroke saved');
+  await draw('rectangle',620,360);await until(async()=>(await current()).length===2,'rectangle saved');
+  const before=(await current()).map(e=>[e.id,e.version,e.versionNonce]);
+  await until(async()=>{const h=await history();return h?.events?.length>=2;},'history recorded');
+  const h=await history();assert.equal(h.estimated,false);assert.equal(h.events.length,2);assert.equal(h.events[0].changes[0].type,'freedraw');
+  console.log('PASS two committed drawing events stored independently');
+  await open();await dialog.getByRole('button',{name:'End replay'}).click();
+  await until(async()=>Number(await timeline().inputValue())===Number(await timeline().getAttribute('max')),'seek to end');
+  await page.waitForTimeout(500);
+  const end=await dialog.locator('canvas').evaluate(c=>{const a=c.getContext('2d').getImageData(0,0,c.width,c.height).data;let n=0;for(let i=0;i<a.length;i+=4)if(a[i]<150&&a[i+1]<150&&a[i+2]<150&&a[i+3]>0)n++;return {w:c.width,h:c.height,n};});
+  assert.ok(end.n>30,JSON.stringify(end));
+  await page.screenshot({path:'/tmp/draw-replay-preview.png'});
+  await dialog.getByRole('button',{name:'Restart replay'}).click();
+  await page.waitForTimeout(400);
+  const start=await dialog.locator('canvas').evaluate(c=>{const a=c.getContext('2d').getImageData(0,0,c.width,c.height).data;let n=0;for(let i=0;i<a.length;i+=4)if(a[i]<150&&a[i+1]<150&&a[i+2]<150&&a[i+3]>0)n++;return {w:c.width,h:c.height,n};});
+  assert.equal(start.w,end.w);assert.equal(start.h,end.h);assert.ok(start.n<end.n*.1,JSON.stringify({start,end}));
+  assert.deepEqual((await current()).map(e=>[e.id,e.version,e.versionNonce]),before);
+  console.log('PASS seek renders empty-to-final drawing in a fixed frame without changing the scene');
+  await dialog.getByRole('combobox',{name:'Playback speed'}).selectOption('4');
+  const downloadPromise=page.waitForEvent('download',{timeout:60000});
+  await dialog.getByRole('button',{name:/Export GIF/}).click();const download=await downloadPromise;
+  const file=await download.path();const bytes=await readFile(file);assert.equal(bytes.subarray(0,6).toString(),'GIF89a');assert.ok(bytes.length>100);await download.saveAs('/tmp/draw-replay-test.gif');
+  console.log('PASS animated GIF exported',bytes.length,'bytes');
+  await dialog.getByRole('button',{name:'Close replay'}).click();
+  assert.deepEqual((await current()).map(e=>[e.id,e.version,e.versionNonce]),before);
+  await page.reload();await page.waitForTimeout(850);
+  await open();await dialog.getByRole('button',{name:'End replay'}).click();await page.waitForTimeout(400);
+  assert.equal((await history()).events.length,2);await dialog.getByRole('button',{name:'Close replay'}).click();
+  await page.getByTestId('new-tab-button').click();await page.waitForTimeout(650);await open();
+  assert.equal(await dialog.getByText('This canvas is empty. Draw something first.').count(),1);
+  assert.equal(await dialog.getByRole('button',{name:/Export GIF/}).isDisabled(),true);
+  assert.deepEqual(errors,[]);
+  console.log('PASS history survives reload, new tab has no previous replay, no browser errors');
+}catch(e){await page.screenshot({path:'/tmp/draw-replay-failure.png'});console.log('scene',JSON.stringify(await storage()));throw e;}
+finally{await browser.close();await new Promise(r=>server.close(r));}
