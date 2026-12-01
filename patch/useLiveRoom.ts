@@ -1,8 +1,10 @@
+import { CaptureUpdateAction } from '@excalidraw/excalidraw';
 import type { OrderedExcalidrawElement as El } from '@excalidraw/excalidraw/element/types';
 import type { AppState, BinaryFiles, ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store';
 import { useExcalidrawFilesStore } from '../store/excalidrawFiles';
+import { bindRoom, roomForTab, unbindRoom } from './roomNavigation';
 
 export type Viewport = { scrollX: number; scrollY: number; zoom: number };
 export type Sticker = { id: string; emoji: string; x: number; y: number; size: number };
@@ -14,10 +16,6 @@ export const EMOJI = ['❤️', '✨', '🎉', '👍', '😂', '🥹', '🔥', '
 export type Member = { id: string; name: string; pointer?: { x: number; y: number } | null; viewport?: Viewport | null };
 export type RoomStatus = 'private' | 'connecting' | 'connected' | 'offline';
 const CLIENT = crypto.randomUUID();
-const parseRoom = () => {
-  const id = new URLSearchParams(location.hash.slice(1)).get('room');
-  return id && /^[a-f0-9]{32}$/.test(id) ? id : null;
-};
 const newer = (a: El | undefined, b: El) => !a || b.version > a.version || (b.version === a.version && b.versionNonce > a.versionNonce);
 const merge = (old: readonly El[], next: readonly El[]): El[] => {
   const items = new Map(old.map(e => [e.id, e]));
@@ -26,8 +24,8 @@ const merge = (old: readonly El[], next: readonly El[]): El[] => {
 };
 
 export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) {
-  const [room, setRoom] = useState<string | null>(parseRoom);
-  const [roomTab, setRoomTab] = useState<number | null>(null);
+  const [room, setRoom] = useState<string | null>(() => roomForTab(tabId));
+  const roomTab = room ? tabId : null;
   const [hydrated, setHydrated] = useState(false);
   const [status, setStatus] = useState<RoomStatus>(room ? 'connecting' : 'private');
   const [members, setMembers] = useState<Member[]>([]);
@@ -52,43 +50,28 @@ export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) 
   latest.current = { api, tabId, roomTab };
   const { setFiles, getFiles } = useExcalidrawFilesStore();
 
-  useEffect(() => {
-    const hash = () => setRoom(parseRoom());
-    window.addEventListener('hashchange', hash);
-    return () => window.removeEventListener('hashchange', hash);
+  const active = useCallback(() => useAppStore.getState().currentTabId === tabId, [tabId]);
+  const referencedFiles = useCallback((elements: readonly { type: string; fileId?: string | null }[], files: BinaryFiles) => {
+    const ids = new Set(elements.filter(e => e.type === 'image').map(e => e.fileId));
+    return Object.fromEntries(Object.entries(files).filter(([id]) => ids.has(id))) as BinaryFiles;
   }, []);
-
-  useEffect(() => {
-    if (!room) { setRoomTab(null); setHydrated(false); setStatus('private'); setStickers([]); setReactions([]); setComments([]); followingRef.current = null; setFollowing(null); return; }
-    followingRef.current = null; setFollowing(null); setMembers([]);
-    const key = 'draw-room-tab:' + room;
-    const saved = localStorage.getItem(key);
-    const existing = saved === null ? NaN : Number(saved);
-    const store = useAppStore.getState();
-    const id = Number.isFinite(existing) && store.tabs.some(t => t.id === existing) ? existing : store.createTab();
-    localStorage.setItem(key, String(id));
-    useAppStore.getState().setCurrentTabId(id);
-    setRoomTab(id);
-    setHydrated(false);
-    setStatus('connecting');
-  }, [room]);
 
   const apply = useCallback((incoming: El[], files: BinaryFiles) => {
     const current = latest.current;
-    if (current.roomTab === null) return [];
+    if (current.roomTab === null || !active()) return [];
     const stored = useAppStore.getState().tabs.find(t => t.id === current.roomTab)?.elements || [];
-    const combined = merge((stored as readonly El[]).filter(e => e.index !== null), incoming);
+    const combined = merge(stored as readonly El[], incoming);
     applying.current = true;
     useAppStore.getState().updateTab(current.roomTab, { elements: combined });
-    if (current.tabId === current.roomTab) current.api?.updateScene({ elements: combined });
+    if (current.tabId === current.roomTab) current.api?.updateScene({ elements: combined, captureUpdate: CaptureUpdateAction.NEVER });
     if (Object.keys(files).length) void getFiles().then(all => {
       const joined = { ...all, ...files };
       void setFiles(joined);
-      current.api?.addFiles(Object.values(files));
+      if (active()) current.api?.addFiles(Object.values(files));
     });
-    setTimeout(() => { applying.current = false; }, 160);
+    applying.current = false;
     return combined;
-  }, [getFiles, setFiles]);
+  }, [getFiles, setFiles, active]);
 
   const flush = useCallback(() => {
     if (ws.current?.readyState !== WebSocket.OPEN || !hydrated) return;
@@ -106,25 +89,28 @@ export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) 
   }, [hydrated]);
 
   useEffect(() => {
-    if (!room || roomTab === null) return;
+    if (!room || roomTab === null || !api) return;
     let closed = false;
     pending.current.clear();
     pendingFiles.current = {};
     sent.current.clear();
+    applying.current = false;
     setHydrated(false);
     const connect = () => {
-      if (closed) return;
+      if (closed || !active()) return;
       setStatus('connecting');
       const url = 'wss://sync.querencia.art/room/' + room + '?client=' + encodeURIComponent(CLIENT) + '&name=' + encodeURIComponent(name);
       const socket = new WebSocket(url);
       ws.current = socket;
       socket.onopen = () => { setError(''); };
       socket.onmessage = event => {
+        if (closed || ws.current !== socket || !active()) return;
         let message: any;
         try { message = JSON.parse(event.data as string); } catch { return; }
         if (message.type === 'snapshot') {
           const elements = Array.isArray(message.elements) ? message.elements as El[] : [];
           const files = message.files && typeof message.files === 'object' ? message.files as BinaryFiles : {};
+          for (const el of elements) sent.current.set(el.id, el.version + ':' + el.versionNonce);
           const joined = apply(elements, files);
           setMembers(Array.isArray(message.members) ? message.members : []);
           setStickers(Array.isArray(message.stickers) ? message.stickers : []);
@@ -135,7 +121,8 @@ export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) 
           const server = new Map(elements.map(e => [e.id, e]));
           for (const el of joined) if (newer(server.get(el.id), el)) pending.current.set(el.id, el);
           void getFiles().then(all => {
-            for (const [id, file] of Object.entries(all)) if (!files[id]) pendingFiles.current[id] = file;
+            if (closed || ws.current !== socket || !active()) return;
+            for (const [id, file] of Object.entries(referencedFiles(joined, all))) if (!files[id]) pendingFiles.current[id] = file;
             if (socket.readyState === WebSocket.OPEN && (pending.current.size || Object.keys(pendingFiles.current).length)) {
               const diff = [...pending.current.values()];
               pending.current.clear();
@@ -147,8 +134,8 @@ export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) 
           });
         } else if (message.type === 'patch') {
           const incoming = Array.isArray(message.elements) ? message.elements as El[] : [];
-          apply(incoming, message.files || {});
           for (const el of incoming) sent.current.set(el.id, el.version + ':' + el.versionNonce);
+          apply(incoming, message.files || {});
         } else if (message.type === 'members') {
           setMembers(Array.isArray(message.members) ? message.members : []);
         } else if (message.type === 'pointer') {
@@ -192,31 +179,37 @@ export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) 
       closed = true;
       if (retry.current) clearTimeout(retry.current);
       if (flushTimer.current) clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+      // Persist the last edits before switching tabs; local storage is also
+      // retained for reconnect if the connection has already dropped.
+      if (ws.current?.readyState === WebSocket.OPEN && (pending.current.size || Object.keys(pendingFiles.current).length)) {
+        ws.current.send(JSON.stringify({ type: 'patch', elements: [...pending.current.values()], files: pendingFiles.current }));
+      }
       ws.current?.close();
       ws.current = null;
     };
-  }, [room, roomTab, name, apply, getFiles]);
+  }, [room, roomTab, name, apply, getFiles, api, active, referencedFiles]);
 
   const sceneChanged = useCallback((elements: readonly El[], files: BinaryFiles) => {
-    if (!room || tabId !== roomTab || applying.current || !hydrated) return;
+    if (!room || tabId !== roomTab || !active() || !hydrated) return;
     for (const el of elements) if (sent.current.get(el.id) !== el.version + ':' + el.versionNonce) pending.current.set(el.id, el);
-    for (const [key, file] of Object.entries(files)) if (!pendingFiles.current[key]) pendingFiles.current[key] = file;
-    if (flushTimer.current) clearTimeout(flushTimer.current);
-    flushTimer.current = setTimeout(flush, 180);
-  }, [room, tabId, roomTab, hydrated, flush]);
+    for (const [key, file] of Object.entries(referencedFiles(elements, files))) if (!pendingFiles.current[key]) pendingFiles.current[key] = file;
+    if (!flushTimer.current) flushTimer.current = setTimeout(() => { flushTimer.current = null; flush(); }, 180);
+  }, [room, tabId, roomTab, hydrated, flush, active, referencedFiles]);
 
   const sendPointer = useCallback((pointer: { x: number; y: number }) => {
+    if (!active()) return;
     const now = Date.now();
     if (now - lastPointer.current < 45) return;
     lastPointer.current = now;
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify({ type: 'pointer', pointer }));
-  }, []);
+  }, [active]);
   const sendView = useCallback((state: AppState) => {
     if (room && roomTab === tabId) {
       setViewport(prev => prev.scrollX === state.scrollX && prev.scrollY === state.scrollY && prev.zoom === state.zoom.value
         ? prev : { scrollX: state.scrollX, scrollY: state.scrollY, zoom: state.zoom.value });
     }
-    if (!room || !hydrated || roomTab !== tabId || followingRef.current) return;
+    if (!active() || !room || !hydrated || roomTab !== tabId || followingRef.current) return;
     const now = Date.now();
     if (now - lastView.current < 125) return;
     lastView.current = now;
@@ -224,7 +217,7 @@ export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) 
     ws.current.send(JSON.stringify({ type: 'view', viewport: {
       scrollX: state.scrollX, scrollY: state.scrollY, zoom: state.zoom.value
     } }));
-  }, [room, hydrated, tabId, roomTab]);
+  }, [room, hydrated, tabId, roomTab, active]);
   const createComment = useCallback((data: { x: number; y: number; kind: 'comment' | 'note'; body: string }) => {
     if (!room || ws.current?.readyState !== WebSocket.OPEN) return;
     const body = data.body.trim().slice(0, 500);
@@ -307,8 +300,24 @@ export function useLiveRoom(api: ExcalidrawImperativeAPI | null, tabId: number) 
       window.removeEventListener('keydown', stopOnEscape);
     };
   }, [following, stopFollowing]);
-  const start = useCallback(() => { location.hash = 'room=' + crypto.randomUUID().replace(/-/g, ''); }, []);
-  const leave = useCallback(() => { location.hash = 'local'; }, []);
+  const start = useCallback(() => {
+    const next = crypto.randomUUID().replace(/-/g, '');
+    bindRoom(next, tabId);
+    setRoom(next);
+    setStatus('connecting');
+  }, [tabId]);
+  const leave = useCallback(() => {
+    if (room) unbindRoom(room, tabId);
+    setRoom(null);
+    setHydrated(false);
+    setStatus('private');
+    setMembers([]);
+    setStickers([]);
+    setComments([]);
+    setReactions([]);
+    followingRef.current = null;
+    setFollowing(null);
+  }, [room, tabId]);
   const setDisplayName = useCallback((value: string) => { const clean = value.trim().slice(0, 32) || 'Guest'; localStorage.setItem('draw-name', clean); setName(clean); }, []);
   const shareUrl = room ? location.origin + '/#room=' + room : '';
   const isApplyingRemote = useCallback(() => applying.current, []);

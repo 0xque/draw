@@ -13,6 +13,8 @@ const overrides = {
   'patch/App.tsx': 'src/App.tsx',
   'patch/useExcalidrawSync.ts': 'src/hooks/useExcalidrawSync.ts',
   'patch/useLiveRoom.ts': 'src/hooks/useLiveRoom.ts',
+  'patch/roomNavigation.ts': 'src/hooks/roomNavigation.ts',
+  'patch/excalidrawFiles.ts': 'src/store/excalidrawFiles.ts',
   'patch/LiveControls.tsx': 'src/components/LiveControls.tsx',
   'patch/CanvasExtras.tsx': 'src/components/CanvasExtras.tsx',
   'patch/CanvasComments.tsx': 'src/components/CanvasComments.tsx',
@@ -22,6 +24,15 @@ for (const [source, target] of Object.entries(overrides)) {
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.copyFileSync(source, destination);
 }
+const storeFile = 'upstream/src/store/appStore.ts';
+let storeSource = fs.readFileSync(storeFile, 'utf8');
+const idLine = 'newTabId = maxId + 1;';
+if (!storeSource.includes(idLine)) throw new Error('Upstream tab IDs changed');
+storeSource = storeSource.replace(idLine, `const lastId = Number(localStorage.getItem('draw-last-tab-id') || '-1');
+          const roomIds = Object.keys(localStorage).filter(k => k.startsWith('draw-room-tab:')).map(k => Number(localStorage.getItem(k))).filter(Number.isFinite);
+          newTabId = Math.max(maxId, Number.isFinite(lastId) ? lastId : -1, ...roomIds) + 1;
+          localStorage.setItem('draw-last-tab-id', String(newTabId));`);
+fs.writeFileSync(storeFile, storeSource);
 const file = 'upstream/src/components/TabBar/index.tsx';
 let content = fs.readFileSync(file, 'utf8');
 const original = "import { useRef } from 'react';";
